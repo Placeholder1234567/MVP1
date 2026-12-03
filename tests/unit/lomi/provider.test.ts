@@ -27,7 +27,8 @@ import {
 	editSection,
 	routeObservations,
 	LomiRateLimitError,
-	transcribeAudio
+	transcribeAudio,
+	lomiCapabilities
 } from '../../../src/lib/server/services/lomi';
 const user = { agencyId: 'agency', profileId: 'profile', features: ['goals'] } as CurrentUser;
 beforeEach(() => {
@@ -37,8 +38,12 @@ beforeEach(() => {
 	vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'demo');
 	vi.stubEnv('VERTEX_REGION', 'us-central1');
 	vi.stubEnv('LOMI_MODEL', 'fixture-model');
+	vi.stubEnv('LOMI_PROVIDER', '');
 });
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+	vi.unstubAllEnvs();
+	vi.unstubAllGlobals();
+});
 it('falls back on malformed provider output without exposing the provider error', async () => {
 	f.request.mockResolvedValue({ data: { content: [{ type: 'text', text: 'invalid JSON' }] } });
 	const result = await draftNote({} as Tx, user, {
@@ -232,4 +237,135 @@ it('uses local suggestions without transmitting or reserving calls when no provi
 	).toBe(true);
 	expect(f.request).not.toHaveBeenCalled();
 	expect(f.record).not.toHaveBeenCalled();
+});
+
+function configureGemini() {
+	vi.stubEnv('LOMI_PROVIDER', 'gemini');
+	vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'demo-guad');
+	vi.stubEnv('FIREBASE_AUTH_EMULATOR_HOST', '127.0.0.1:9099');
+	vi.stubEnv('GEMINI_API_KEY', 'synthetic-test-key');
+	vi.stubEnv('LOMI_GEMINI_MODEL', 'gemini-fixture');
+	const request = vi.fn();
+	vi.stubGlobal('fetch', request);
+	return request;
+}
+const geminiReply = (value: unknown, finishReason = 'STOP') => ({
+	ok: true,
+	json: async () => ({
+		candidates: [{ finishReason, content: { parts: [{ text: JSON.stringify(value) }] } }]
+	})
+});
+it('uses Gemini for an opted-in synthetic app draft with an explicit top-level schema', async () => {
+	const request = configureGemini();
+	request.mockResolvedValue(
+		geminiReply({ activities: '', meals: 'Ate lunch.', mood: '', health: '', goalReferences: [] })
+	);
+	const result = await draftNote({} as Tx, user, {
+		clientId: 'person',
+		type: 'shift',
+		prompt: 'Ate lunch.'
+	});
+	expect(result.fallback).toBe(false);
+	expect(result.content.meals).toBe('Ate lunch.');
+	expect(request).toHaveBeenCalledTimes(1);
+	const [url, options] = request.mock.calls[0];
+	expect(url).not.toContain('synthetic-test-key');
+	expect(options.headers['x-goog-api-key']).toBe('synthetic-test-key');
+	const body = JSON.parse(options.body);
+	expect(body.generationConfig.responseJsonSchema.properties.meals.type).toBe('string');
+	expect(body.generationConfig.responseJsonSchema.properties).not.toHaveProperty('sections');
+	expect(body.generationConfig.responseJsonSchema.required).toContain('goalReferences');
+	expect(f.request).not.toHaveBeenCalled();
+	expect(f.record).toHaveBeenCalledWith({}, 'agency', 'profile', 'draft');
+});
+it('keeps Gemini disabled outside a loopback Auth-emulator demo and never falls through to Vertex', async () => {
+	const request = configureGemini();
+	for (const [key, bad, good] of [
+		['GOOGLE_CLOUD_PROJECT', 'real-project', 'demo-guad'],
+		['FIREBASE_AUTH_EMULATOR_HOST', 'remote.example:9099', '127.0.0.1:9099'],
+		['LOMI_GEMINI_MODEL', '', 'gemini-fixture'],
+		['GUAD_E2E', '1', '']
+	]) {
+		vi.stubEnv(key, bad);
+		expect(lomiCapabilities().draft).toBe(false);
+		const result = await draftNote({} as Tx, user, {
+			clientId: 'person',
+			type: 'shift',
+			prompt: 'Ate lunch.'
+		});
+		expect(result.fallback).toBe(true);
+		vi.stubEnv(key, good);
+	}
+	expect(request).not.toHaveBeenCalled();
+	expect(f.request).not.toHaveBeenCalled();
+	expect(f.record).not.toHaveBeenCalled();
+});
+it('rejects nested, empty and truncated Gemini drafts and preserves original observations', async () => {
+	const request = configureGemini();
+	for (const reply of [
+		geminiReply({ sections: { activities: '', meals: 'Ate lunch.', mood: '', health: '' } }),
+		geminiReply({ activities: '', meals: '', mood: '', health: '', goalReferences: [] }),
+		geminiReply({ activities: '', meals: 'Ate lunch.', mood: '', health: '' }, 'MAX_TOKENS')
+	]) {
+		request.mockResolvedValue(reply);
+		const result = await draftNote({} as Tx, user, {
+			clientId: 'person',
+			type: 'shift',
+			prompt: 'Ate lunch.'
+		});
+		expect(result.fallback).toBe(true);
+		expect(result.content.meals).toBe('Ate lunch.');
+	}
+});
+it('returns a labeled fallback on Gemini quota failure without retries or upstream errors', async () => {
+	const request = configureGemini();
+	request.mockResolvedValue({
+		ok: false,
+		status: 429,
+		json: vi.fn(() => {
+			throw new Error('private payload');
+		})
+	});
+	const result = await draftNote({} as Tx, user, {
+		clientId: 'person',
+		type: 'shift',
+		prompt: 'Ate lunch.'
+	});
+	expect(result.fallback).toBe(true);
+	expect(request).toHaveBeenCalledTimes(1);
+	expect(JSON.stringify(result)).not.toContain('private payload');
+});
+it('checks person access before transmitting any Gemini observations', async () => {
+	const request = configureGemini();
+	f.person.mockResolvedValue(null);
+	await expect(
+		draftNote({} as Tx, user, { clientId: 'other', type: 'shift', prompt: 'Ate lunch.' })
+	).rejects.toThrow('That person is not in your homes');
+	expect(request).not.toHaveBeenCalled();
+});
+it('uses the same Gemini transport for proposed edits and routed follow-ups', async () => {
+	const request = configureGemini();
+	request.mockResolvedValueOnce(geminiReply({ text: 'Ate lunch and drank water.' }));
+	const edit = await editSection({} as Tx, user, {
+		clientId: 'person',
+		section: 'meals',
+		current: 'Ate lunch.',
+		input: 'Drank water.'
+	});
+	expect(edit).toEqual({ text: 'Ate lunch and drank water.', fallback: false });
+	request.mockResolvedValueOnce(
+		geminiReply({ updates: [{ section: 'meals', text: 'Ate lunch and drank water.' }] })
+	);
+	const route = await routeObservations({} as Tx, user, {
+		clientId: 'person',
+		message: 'Drank water.',
+		current: { activities: '', meals: 'Ate lunch.', mood: '', health: '' }
+	});
+	expect(route.fallback).toBe(false);
+	expect(
+		JSON.parse(request.mock.calls[0][1].body).generationConfig.responseJsonSchema.properties
+	).toHaveProperty('text');
+	expect(
+		JSON.parse(request.mock.calls[1][1].body).generationConfig.responseJsonSchema.properties
+	).toHaveProperty('updates');
 });
