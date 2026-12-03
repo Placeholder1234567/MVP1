@@ -84,3 +84,22 @@ This does not connect Gemini audio or configure Chirp: voice still requires the
 existing STT_RECOGNIZER. Test typed drafting/edit/review first. Phone viewport
 and physical-device voice/storage testing remain separate acceptance work.
 No live Gemini call, browser execution or database execution by Codex is claimed.
+
+## Dependency gate encountered during validation
+
+The first PR347 core CI job stopped at the unchanged production audit before
+lint/types/unit execution. The December 3 snapshot reported nine production
+records (seven moderate, two critical), superseding the older November snapshot.
+The critical records were cross-spawn 7.0.6 and websocket-driver 0.7.5.
+
+The follow-up lock-only update selects cross-spawn 7.1.2, websocket-driver 0.8.3
+and its websocket-extensions dependency 0.3.0. Every existing parent range
+admits these versions; package.json and all other lock nodes are unchanged.
+No forced resolution, parent downgrade, audit threshold or CI budget changed.
+This is remediation of the reported package versions, not evidence of an
+exploitable Guad path or a waiver of the remaining findings.
+
+The follow-up local audit reports seven moderate production records with no
+high/critical records. The full audit reports 32 records (29 moderate, three
+high, no critical); the high records are @sveltejs/kit, tar and ws. They remain
+unresolved and are not waived by the passing production-audit threshold.
