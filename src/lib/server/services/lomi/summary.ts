@@ -142,7 +142,8 @@ export async function summarizeDay(
 						'Return {summary:string, highlights:[{text}]}.',
 					data: snapshot
 				},
-				true
+				true,
+				z.toJSONSchema(ModelSummary)
 			)
 		);
 		// The prompt asks for facts only; anything that still reads as clinical
